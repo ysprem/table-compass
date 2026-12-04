@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "table-compass": {
+      "command": "uvx",
+      "args": ["table-compass", "mcp"]
+    }
+  }
+}
