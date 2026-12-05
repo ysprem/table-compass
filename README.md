@@ -72,6 +72,12 @@ uv run table-compass research order_line_items \
   --repo examples/demo_ecommerce \
   --dialect duckdb \
   --connection examples/demo_ecommerce/warehouse.duckdb
+# 3. Lint a candidate SQL query against the dossier & repo guardrails
+uv run table-compass lint \
+  "SELECT SUM(order_total_usd), SUM(legacy_gross_revenue) FROM order_line_items" \
+  --repo examples/demo_ecommerce \
+  --dialect duckdb \
+  --connection examples/demo_ecommerce/warehouse.duckdb
 ```
 
 TableCompass immediately surfaces:
@@ -80,6 +86,7 @@ TableCompass immediately surfaces:
 - Tribal filters (`order_line_items.is_internal_test = FALSE` and `order_line_items.order_status = 'completed'` in 4/4 queries)
 - Deduplication idiom (`QUALIFY ROW_NUMBER() OVER (PARTITION BY order_line_items.order_id ORDER BY order_line_items.line_item_id) = 1`)
 - Trap warning on `legacy_gross_revenue` (**87.5% NULL, 0 query refs — unused in observed queries**)
+- Pre-SQL lint findings catching missing tribal filters, `SUM(order_total_usd)` grain fan-out, and `legacy_gross_revenue` before execution
 
 ---
 
@@ -93,6 +100,7 @@ TableCompass immediately surfaces:
 | `mine_query_history` | Optional bounded warehouse query-log digest parsed locally with PII literal redaction. |
 | `save_dossier` | Writes `.table-compass/tables/<fqn>.md` while preserving `Human Notes`. |
 | `dry_run_sql` | Validates SQL and estimates scan cost / query plan without executing. |
+| `lint_sql` | Statically lints candidate SQL against cached dossiers & AST guardrails (read-only firewall, partition & tribal filters, grain fan-out, deprecated columns, join keys). |
 | `research_table` | All-in-one pass combining repo mining + optional warehouse/history + dossier rendering. |
 
 ---

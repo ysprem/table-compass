@@ -16,6 +16,7 @@ from table_compass.dossier import render_dossier
 from table_compass.dossier import save_dossier as _save_dossier
 from table_compass.history_miner import mine_query_history as _mine_query_history
 from table_compass.repo_miner import mine_repo_usage as _mine_repo_usage
+from table_compass.sql_linter import lint_sql as _lint_sql
 
 mcp = _MCPServer(
     "table-compass",
@@ -183,6 +184,34 @@ def research_table(
         },
         indent=2,
     )
+
+
+@mcp.tool()
+def lint_sql(
+    sql: str,
+    repo_path: str = ".",
+    dialect: str | None = None,
+    connection: str | None = None,
+    allow_writes: bool = False,
+    strict: bool = False,
+    fallback_to_repo: bool = True,
+) -> str:
+    """Statically lint candidate SQL against cached Table Dossiers, repo usage, and AST guardrails.
+
+    Catches non-read-only DDL/DML writes, unbounded SELECT *, missing partition filters,
+    missing tribal WHERE filters, deprecated/high-null trap columns, grain fan-out aggregations,
+    and non-canonical join keys before execution.
+    """
+    report = _lint_sql(
+        sql=sql,
+        repo_path=repo_path,
+        dialect=dialect,
+        connection=connection,
+        allow_writes=allow_writes,
+        strict=strict,
+        fallback_to_repo=fallback_to_repo,
+    )
+    return json.dumps(report.to_dict(), indent=2)
 
 
 def run_server() -> None:
