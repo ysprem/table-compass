@@ -1,0 +1,12 @@
+version: 2
+
+models:
+  - name: order_line_items
+    description: "Line-item grain order table (1 row per order_id + line_item_id). Do NOT sum order_total_usd across line items."
+    columns:
+      - name: order_id
+        description: "Parent order identifier (repeats across line items)."
+      - name: net_item_revenue_usd
+        description: "Canonical item-level net revenue in USD after discounts."
+      - name: legacy_gross_revenue
+        description: "DEPRECATED (v1 billing). Mostly NULL since Q1 2026."

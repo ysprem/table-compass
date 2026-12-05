@@ -1,0 +1,19 @@
+{
+  "name": "table-compass",
+  "version": "0.1.0",
+  "description": "Zero-infrastructure pre-SQL table research plugin. Mines local SQL/dbt repos, live warehouse metadata, and optional query history to build cached Table Dossiers before writing SQL.",
+  "author": {
+    "name": "Sai Prem Yemmanoor"
+  },
+  "license": "Apache-2.0",
+  "keywords": [
+    "sql",
+    "analytics",
+    "data-science",
+    "dbt",
+    "duckdb",
+    "bigquery",
+    "snowflake",
+    "postgres"
+  ]
+}

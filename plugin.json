@@ -1,0 +1,14 @@
+{
+  "$schema": "https://agentplugins.dev/schemas/v1/plugin.json",
+  "name": "table-compass",
+  "version": "0.1.0",
+  "description": "Zero-infrastructure pre-SQL table research plugin. Mines your codebase, live warehouse metadata, and optional query history to build cached Table Dossiers before agents write SQL.",
+  "author": {
+    "name": "Sai Prem Yemmanoor"
+  },
+  "license": "Apache-2.0",
+  "skills": [
+    "skills/table-compass"
+  ],
+  "mcpServers": "mcp.json"
+}

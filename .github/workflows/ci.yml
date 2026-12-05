@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install dependencies
+        run: |
+          uv venv --allow-existing
+          uv pip install -e ".[dev]"
+
+      - name: Run pytest
+        run: uv run --no-sync pytest -v
+
+      - name: Validate plugin manifests & MCP server tools
+        run: |
+          uv run --no-sync python -c "
+          import asyncio, json, pathlib
+          from table_compass.server import mcp
+
+          manifests = [
+              'plugin.json',
+              'mcp.json',
+              '.antigravity-plugin/plugin.json',
+              'mcp_config.json',
+              '.claude-plugin/plugin.json',
+              '.claude-plugin/marketplace.json',
+              '.mcp.json',
+          ]
+          for path in manifests:
+              json.loads(pathlib.Path(path).read_text())
+
+          tools = asyncio.run(mcp.list_tools())
+          assert len(tools) >= 7, f'Expected >= 7 MCP tools, got {len(tools)}'
+          print('Validated manifests and MCP tools:', [t.name for t in tools])
+          "

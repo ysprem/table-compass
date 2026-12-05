@@ -1,0 +1,13 @@
+{
+  "name": "table-compass",
+  "owner": {
+    "name": "Sai Prem Yemmanoor"
+  },
+  "plugins": [
+    {
+      "name": "table-compass",
+      "source": "./",
+      "description": "Zero-infrastructure pre-SQL table research plugin and MCP server for DuckDB, Postgres, BigQuery, and Snowflake."
+    }
+  ]
+}
