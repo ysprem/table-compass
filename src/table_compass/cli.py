@@ -13,6 +13,7 @@ from table_compass.dossier import check_dossier, render_dossier, save_dossier
 from table_compass.history_miner import mine_query_history
 from table_compass.repo_miner import mine_repo_usage
 from table_compass.server import run_server
+from table_compass.sql_linter import format_lint_report, lint_sql
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -67,6 +68,41 @@ def build_parser() -> argparse.ArgumentParser:
     p_res.add_argument("--connection", default=None, help="Database path, DSN, project, or connection name.")
     p_res.add_argument("--history", action="store_true", help="Also mine optional warehouse query history.")
     p_res.add_argument("--no-save", action="store_true", help="Print dossier without saving to .table-compass/.")
+
+    # lint
+    p_lint = sub.add_parser(
+        "lint",
+        help="Statically lint SQL against cached Table Dossiers, repo usage, and AST guardrails.",
+    )
+    p_lint.add_argument("sql", nargs="?", default=None, help="Inline SQL string to lint (omit when using --file).")
+    p_lint.add_argument(
+        "--file",
+        "-f",
+        dest="sql_file",
+        default=None,
+        help="Path to a .sql file to lint, or '-' to read from stdin.",
+    )
+    p_lint.add_argument("--repo", default=".", help="Path to local repository (default: .).")
+    p_lint.add_argument(
+        "--dialect",
+        default=None,
+        choices=["duckdb", "postgres", "bigquery", "snowflake"],
+        help="Optional warehouse dialect for parsing and metadata fallback.",
+    )
+    p_lint.add_argument("--connection", default=None, help="Optional database path, DSN, project, or connection name.")
+    p_lint.add_argument("--allow-writes", action="store_true", help="Allow INSERT/UPDATE/DELETE/DDL statements.")
+    p_lint.add_argument("--strict", action="store_true", help="Exit non-zero on warnings as well as errors.")
+    p_lint.add_argument(
+        "--no-repo-fallback",
+        action="store_true",
+        help="Only check cached dossiers (skip live local repo mining fallback).",
+    )
+    p_lint.add_argument(
+        "--format",
+        choices=["text", "json"],
+        default="text",
+        help="Output format (default: text).",
+    )
 
     return parser
 
@@ -144,6 +180,31 @@ def main(argv: list[str] | None = None) -> int:
 
         print(markdown)
         return 0
+
+    if args.command == "lint":
+        if args.sql_file == "-":
+            sql_text = sys.stdin.read()
+        elif args.sql_file:
+            sql_text = Path(args.sql_file).read_text(encoding="utf-8")
+        elif args.sql:
+            sql_text = args.sql
+        else:
+            parser.error("Provide an inline SQL query or --file <path> (or --file - for stdin).")
+
+        report = lint_sql(
+            sql=sql_text,
+            repo_path=args.repo,
+            dialect=args.dialect,
+            connection=args.connection,
+            allow_writes=args.allow_writes,
+            strict=args.strict,
+            fallback_to_repo=not args.no_repo_fallback,
+        )
+        if args.format == "json":
+            print(json.dumps(report.to_dict(), indent=2))
+        else:
+            print(format_lint_report(report))
+        return 0 if report.passed else 1
 
     return 1
 
