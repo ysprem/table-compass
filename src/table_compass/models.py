@@ -125,6 +125,53 @@ class DossierStatus:
         return asdict(self)
 
 
+@dataclass
+class TableGuardrails:
+    """Structured pre-SQL guardrails extracted from a dossier, repo digest, or warehouse metadata."""
+
+    table_fqn: str
+    source: str  # e.g. "dossier:.table-compass/tables/order_line_items.md", "repo_miner", "warehouse_metadata"
+    partition_columns: list[str] = field(default_factory=list)
+    required_filters: list[FilterPattern] = field(default_factory=list)
+    total_queries: int = 0
+    dedup_patterns: list[DeduplicationPattern] = field(default_factory=list)
+    dedup_partition_keys: list[str] = field(default_factory=list)
+    canonical_joins: list[JoinPattern] = field(default_factory=list)
+    trap_columns: dict[str, str] = field(default_factory=dict)  # col_lower -> reason
+    non_additive_columns: dict[str, str] = field(default_factory=dict)  # col_lower -> reason
+    all_known_columns: set[str] = field(default_factory=set)
+
+
+@dataclass
+class LintFinding:
+    """Single pre-SQL guardrail finding emitted by lint_sql."""
+
+    code: str
+    severity: str  # "error", "warning", "info"
+    message: str
+    table: str | None = None
+    suggestion: str | None = None
+    source: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class LintReport:
+    """Structured result from TableCompass pre-SQL guardrail linting."""
+
+    passed: bool
+    dialect: str | None = None
+    tables_checked: list[str] = field(default_factory=list)
+    dossiers_used: dict[str, str] = field(default_factory=dict)
+    findings: list[LintFinding] = field(default_factory=list)
+    summary: dict[str, int] = field(default_factory=lambda: {"error": 0, "warning": 0, "info": 0})
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
 def compute_schema_hash(columns: list[ColumnInfo]) -> str:
     """Compute a deterministic short hash over column names and normalized types."""
     normalized = [

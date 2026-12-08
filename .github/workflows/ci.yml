@@ -46,6 +46,8 @@ jobs:
               json.loads(pathlib.Path(path).read_text())
 
           tools = asyncio.run(mcp.list_tools())
-          assert len(tools) >= 7, f'Expected >= 7 MCP tools, got {len(tools)}'
-          print('Validated manifests and MCP tools:', [t.name for t in tools])
+          names = [t.name for t in tools]
+          assert len(tools) >= 8, f'Expected >= 8 MCP tools, got {len(tools)}'
+          assert 'lint_sql' in names, f'Missing lint_sql in {names}'
+          print('Validated manifests and MCP tools:', names)
           "

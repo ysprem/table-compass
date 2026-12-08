@@ -10,12 +10,16 @@ from typing import Any
 import yaml
 
 from table_compass.models import (
+    DeduplicationPattern,
     DossierStatus,
+    FilterPattern,
     HistoryDigest,
+    JoinPattern,
     RepoUsageDigest,
+    TableGuardrails,
     TableMetadata,
 )
-from table_compass.sql_analyzer import normalize_table_name
+from table_compass.sql_analyzer import normalize_table_name, table_basename, tables_match
 
 DOSSIER_DIR = ".table-compass/tables"
 HUMAN_NOTES_START = "<!-- human-notes:start -->"
@@ -42,6 +46,29 @@ def dossier_path_for(table_fqn: str, repo_path: str | Path = ".") -> Path:
     return Path(repo_path).resolve() / DOSSIER_DIR / f"{safe}.md"
 
 
+def resolve_dossier_path(table_fqn: str, repo_path: str | Path = ".") -> Path | None:
+    """Find an existing cached dossier matching exact FQN or table basename."""
+    exact = dossier_path_for(table_fqn, repo_path=repo_path)
+    if exact.is_file():
+        return exact
+
+    cache_dir = Path(repo_path).resolve() / DOSSIER_DIR
+    if not cache_dir.is_dir():
+        return None
+
+    for candidate in sorted(cache_dir.glob("*.md")):
+        if tables_match(candidate.stem, table_fqn):
+            return candidate
+        try:
+            meta = parse_frontmatter(candidate.read_text(encoding="utf-8", errors="ignore"))
+        except OSError:
+            continue
+        fm_table = str(meta.get("table", "")).strip()
+        if fm_table and tables_match(fm_table, table_fqn):
+            return candidate
+    return None
+
+
 def parse_frontmatter(markdown: str) -> dict[str, Any]:
     """Extract YAML frontmatter from a dossier file."""
     match = _FRONTMATTER_RE.match(markdown)
@@ -60,8 +87,9 @@ def check_dossier(
     live_schema_hash: str | None = None,
 ) -> DossierStatus:
     """Check whether a cached dossier exists and whether its schema hash is still fresh."""
-    path = dossier_path_for(table_fqn, repo_path=repo_path)
-    if not path.is_file():
+    resolved = resolve_dossier_path(table_fqn, repo_path=repo_path)
+    path = resolved or dossier_path_for(table_fqn, repo_path=repo_path)
+    if resolved is None:
         return DossierStatus(
             table_fqn=table_fqn,
             status="missing",
@@ -291,3 +319,225 @@ def _format_bytes(num_bytes: int) -> str:
             return f"{size:.1f} {unit}"
         size /= 1024.0
     return f"{size:.1f} PB"
+
+
+_PARTITION_BY_RE = re.compile(
+    r"\bPARTITION\s+BY\s+([^)\n]+?)(?=\s+ORDER\s+BY\b|\s*\))",
+    re.IGNORECASE,
+)
+_DISTINCT_ON_RE = re.compile(r"\bDISTINCT\s+ON\s*\(([^)\n]+)\)", re.IGNORECASE)
+_DO_NOT_SUM_RE = re.compile(
+    r"(?:do\s+not|don't|never)\s+(?:sum|avg|average|aggregate)\s+`?([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?)`?",
+    re.IGNORECASE,
+)
+_PARTITION_LINE_RE = re.compile(
+    r"\*\*Partition[^*]*:\*\*\s*`([^`]+)`",
+    re.IGNORECASE,
+)
+_FILTER_BULLET_RE = re.compile(
+    r"^-\s+`([^`]+)`\s+_\(seen(?:\s+in)?\s+(\d+)(?:/(\d+))?",
+    re.IGNORECASE,
+)
+_JOIN_BULLET_RE = re.compile(
+    r"^-\s+`((?:(?:LEFT|RIGHT|FULL|INNER|CROSS|OUTER)\s+)*JOIN)\s+([^\s`]+)\s+ON\s+([^`]+)`\s+_\(seen\s+(\d+)",
+    re.IGNORECASE,
+)
+_DEDUP_BULLET_RE = re.compile(
+    r"^\s*-\s+`([^`]+)`\s+_\(seen\s+(\d+)",
+    re.IGNORECASE,
+)
+_TRAP_NOTE_KEYWORDS = (
+    "unused in observed",
+    "high nulls",
+    "deprecated",
+    "do not use",
+    "don't use",
+    "legacy",
+    "obsolete",
+)
+_NON_ADDITIVE_NOTE_KEYWORDS = (
+    "do not sum",
+    "don't sum",
+    "never sum",
+    "repeats across",
+    "repeated across",
+    "non-additive",
+    "non additive",
+    "double-count",
+    "double count",
+)
+
+
+def extract_dedup_partition_keys(pattern: str) -> list[str]:
+    """Extract normalized column names used in PARTITION BY or DISTINCT ON dedup idioms."""
+    keys: list[str] = []
+    for regex in (_PARTITION_BY_RE, _DISTINCT_ON_RE):
+        for match in regex.finditer(pattern):
+            for raw_expr in match.group(1).split(","):
+                col = raw_expr.strip().strip("`\"'[]")
+                if not col:
+                    continue
+                # Strip table qualifier (e.g. order_line_items.order_id -> order_id)
+                base = table_basename(col)
+                if base and base not in keys:
+                    keys.append(base)
+    return keys
+
+
+def extract_non_additive_hints(text: str) -> dict[str, str]:
+    """Detect explicit 'do not sum <col>' / 'never aggregate <col>' warnings in docs or notes."""
+    hints: dict[str, str] = {}
+    if not text:
+        return hints
+    for match in _DO_NOT_SUM_RE.finditer(text):
+        col = table_basename(match.group(1))
+        if col:
+            hints[col] = f"Documentation warns: '{match.group(0).strip()}'"
+    return hints
+
+
+def parse_dossier_guardrails(
+    markdown: str,
+    table_fqn: str,
+    source: str = "dossier",
+) -> TableGuardrails:
+    """Parse structured pre-SQL guardrails from a TableCompass Markdown dossier."""
+    guardrails = TableGuardrails(table_fqn=table_fqn, source=source)
+    fm = parse_frontmatter(markdown)
+    body = _FRONTMATTER_RE.sub("", markdown)
+
+    # 1. Optional explicit YAML frontmatter overrides
+    for pcol in fm.get("partition_columns") or []:
+        c = table_basename(str(pcol))
+        if c and c not in guardrails.partition_columns:
+            guardrails.partition_columns.append(c)
+
+    for dkey in fm.get("dedup_partition_keys") or []:
+        c = table_basename(str(dkey))
+        if c and c not in guardrails.dedup_partition_keys:
+            guardrails.dedup_partition_keys.append(c)
+
+    for raw_filter in fm.get("required_filters") or []:
+        if isinstance(raw_filter, str) and raw_filter.strip():
+            guardrails.required_filters.append(
+                FilterPattern(predicate=raw_filter.strip(), count=999, sources=[source])
+            )
+
+    fm_traps = fm.get("trap_columns")
+    if isinstance(fm_traps, dict):
+        for col, reason in fm_traps.items():
+            guardrails.trap_columns[table_basename(str(col))] = str(reason)
+    elif isinstance(fm_traps, list):
+        for col in fm_traps:
+            guardrails.trap_columns[table_basename(str(col))] = "Flagged as trap column in dossier frontmatter"
+
+    fm_non_add = fm.get("non_additive_columns")
+    if isinstance(fm_non_add, dict):
+        for col, reason in fm_non_add.items():
+            guardrails.non_additive_columns[table_basename(str(col))] = str(reason)
+    elif isinstance(fm_non_add, list):
+        for col in fm_non_add:
+            guardrails.non_additive_columns[table_basename(str(col))] = (
+                "Flagged as non-additive across table grain in dossier frontmatter"
+            )
+
+    # 2. Extract global 'do not sum <col>' hints from descriptions & human notes
+    for col, reason in extract_non_additive_hints(body).items():
+        guardrails.non_additive_columns.setdefault(col, reason)
+
+    # 3. Walk Markdown sections
+    section = ""
+    for line in body.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("## "):
+            section = stripped[3:].strip().lower()
+            continue
+
+        # Partition columns line
+        pmatch = _PARTITION_LINE_RE.search(stripped)
+        if pmatch:
+            for raw_col in pmatch.group(1).split(","):
+                c = table_basename(raw_col)
+                if c and c not in guardrails.partition_columns:
+                    guardrails.partition_columns.append(c)
+            continue
+
+        if "storage" in section or "grain" in section or "cost" in section:
+            dmatch = _DEDUP_BULLET_RE.match(line)
+            if dmatch:
+                pat = dmatch.group(1).strip()
+                cnt = int(dmatch.group(2))
+                upper = pat.upper()
+                if any(tok in upper for tok in ("QUALIFY", "ROW_NUMBER", "DISTINCT ON", "PARTITION BY")):
+                    guardrails.dedup_patterns.append(
+                        DeduplicationPattern(pattern=pat, count=cnt, sources=[source])
+                    )
+                    for key in extract_dedup_partition_keys(pat):
+                        if key not in guardrails.dedup_partition_keys:
+                            guardrails.dedup_partition_keys.append(key)
+
+        elif "join" in section:
+            jmatch = _JOIN_BULLET_RE.match(stripped)
+            if jmatch:
+                guardrails.canonical_joins.append(
+                    JoinPattern(
+                        join_type=jmatch.group(1).strip().upper(),
+                        target_table=jmatch.group(2).strip(),
+                        condition=jmatch.group(3).strip(),
+                        count=int(jmatch.group(4)),
+                        sources=[source],
+                    )
+                )
+
+        elif "filter" in section:
+            fmatch = _FILTER_BULLET_RE.match(stripped)
+            if fmatch:
+                pred = fmatch.group(1).strip()
+                cnt = int(fmatch.group(2))
+                total = int(fmatch.group(3)) if fmatch.group(3) else 0
+                if total > guardrails.total_queries:
+                    guardrails.total_queries = total
+                guardrails.required_filters.append(
+                    FilterPattern(predicate=pred, count=cnt, sources=[source])
+                )
+
+        elif "column" in section or "trap" in section:
+            # Markdown table row: | `col` | `type` | 87.5% | 1 | 0 | notes |
+            if stripped.startswith("|") and stripped.endswith("|"):
+                cells = [c.strip() for c in stripped.strip("|").split("|")]
+                if len(cells) >= 6 and cells[0] and not cells[0].startswith(":---") and cells[0].lower() != "column":
+                    col_name = table_basename(cells[0].strip("` "))
+                    if not col_name:
+                        continue
+                    guardrails.all_known_columns.add(col_name)
+                    null_str = cells[2].rstrip("%").strip()
+                    refs_str = cells[4].strip()
+                    notes = cells[5].strip()
+                    notes_lower = notes.lower()
+
+                    reasons: list[str] = []
+                    if any(kw in notes_lower for kw in _TRAP_NOTE_KEYWORDS):
+                        reasons.append(notes)
+                    else:
+                        try:
+                            if null_str not in {"—", "-", ""} and float(null_str) >= 50.0:
+                                reasons.append(f"High nulls ({null_str}%)")
+                        except ValueError:
+                            pass
+                        try:
+                            if (
+                                guardrails.total_queries >= 2
+                                and refs_str.isdigit()
+                                and int(refs_str) == 0
+                            ):
+                                reasons.append("Unused in observed queries")
+                        except ValueError:
+                            pass
+
+                    if reasons:
+                        guardrails.trap_columns[col_name] = "; ".join(reasons)
+
+                    if any(kw in notes_lower for kw in _NON_ADDITIVE_NOTE_KEYWORDS):
+                        guardrails.non_additive_columns[col_name] = notes
+
+    return guardrails

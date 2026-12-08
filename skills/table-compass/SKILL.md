@@ -48,9 +48,10 @@ Read `references/dossier-template.md` and synthesize a concise, high-signal doss
 
 Call `save_dossier(table_fqn, markdown_body, metadata)` to write `.table-compass/tables/<safe_fqn>.md`. Any existing `<!-- human-notes:start --> ... <!-- human-notes:end -->` section is automatically preserved across refreshes.
 
-## Step 4: Write Verified SQL
+## Step 4: Lint & Write Verified SQL
 
-Now answer the user's original question using the dossier:
-- Apply mandatory partition filters and standard exclusion predicates (and explicitly note any default filters applied in your answer).
+Before executing or returning final analytical SQL:
+- Call `lint_sql(sql, repo_path, dialect)` to statically verify your query against cached Table Dossiers and AST guardrails (catches accidental write/DDL statements, unbounded `SELECT *`, missing partition filters, missing tribal `WHERE` exclusions, deprecated/high-null columns, grain fan-out aggregations, and non-canonical join keys).
+- Resolve any errors or unintended warnings—and explicitly note any default tribal filters applied in your answer.
 - Respect the verified table grain when aggregating or joining.
 - If a `dry_run` check is available on a cloud warehouse, validate syntax and scan cost before executing expensive queries.
