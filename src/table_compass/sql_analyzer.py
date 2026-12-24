@@ -237,6 +237,7 @@ def _canonicalize_expression(
     expr: exp.Expression,
     alias_map: dict[str, str],
     redact_sensitive: bool = False,
+    default_table: str | None = None,
 ) -> str:
     """Rewrite table aliases to canonical table basenames and normalize SQL."""
     cloned = expr.copy()
@@ -245,6 +246,8 @@ def _canonicalize_expression(
         tbl = col.table.lower() if col.table else ""
         if tbl and tbl in alias_map:
             col.set("table", exp.to_identifier(table_basename(alias_map[tbl])))
+        elif not tbl and default_table and col.name and col.name != "*":
+            col.set("table", exp.to_identifier(default_table))
 
     if redact_sensitive:
         for lit in cloned.find_all(exp.Literal):
@@ -262,6 +265,36 @@ def _extract_cte_names(stmt: exp.Expression) -> set[str]:
         if cte.alias:
             names.add(cte.alias.lower())
     return names
+
+
+def _resolve_passthrough_ctes(stmt: exp.Expression, cte_names: set[str]) -> dict[str, str]:
+    """Map single-source (dedup/filter/projection) CTE names to their underlying table FQN.
+
+    Resolves transitively in declaration order so chained CTEs also propagate cleanly,
+    while skipping multi-table joined CTEs to avoid misattributing peer-table columns.
+    """
+    cte_to_fqn: dict[str, str] = {}
+    for cte in stmt.find_all(exp.CTE):
+        if not cte.alias or cte.this is None:
+            continue
+        cte_alias = cte.alias.lower()
+        underlying_fqns: set[str] = set()
+        ambiguous = False
+        for tbl in cte.this.find_all(exp.Table):
+            if not tbl.name:
+                continue
+            tname_lower = tbl.name.lower()
+            if tname_lower in cte_names:
+                if tname_lower in cte_to_fqn:
+                    underlying_fqns.add(cte_to_fqn[tname_lower])
+                else:
+                    ambiguous = True
+                    break
+            else:
+                underlying_fqns.add(_full_table_ident(tbl))
+        if not ambiguous and len(underlying_fqns) == 1:
+            cte_to_fqn[cte_alias] = next(iter(underlying_fqns))
+    return cte_to_fqn
 
 
 def analyze_sql_corpus(
@@ -311,7 +344,8 @@ def analyze_sql_corpus(
             if snippet.source not in analysis.example_references and len(analysis.example_references) < 12:
                 analysis.example_references.append(snippet.source)
 
-            # Build alias -> canonical table name map for this statement
+            # Build alias -> canonical table name map for this statement (including passthrough CTEs)
+            cte_to_fqn = _resolve_passthrough_ctes(stmt, cte_names)
             alias_map: dict[str, str] = {}
             target_aliases: set[str] = set()
             for t in tables_in_stmt:
@@ -324,16 +358,33 @@ def analyze_sql_corpus(
                     target_aliases.add(alias)
                     target_aliases.add(base)
 
+            for t in stmt.find_all(exp.Table):
+                if not t.name:
+                    continue
+                tname_lower = t.name.lower()
+                if tname_lower in cte_to_fqn:
+                    fqn = cte_to_fqn[tname_lower]
+                    alias = t.alias.lower() if t.alias else tname_lower
+                    alias_map[alias] = fqn
+                    alias_map[tname_lower] = fqn
+                    if tables_match(fqn, target_table):
+                        target_aliases.add(alias)
+                        target_aliases.add(tname_lower)
+
             single_table_query = len({table_basename(_full_table_ident(t)) for t in tables_in_stmt}) == 1
 
-            # 1. Extract JOIN patterns involving the target table
+            # 1. Extract JOIN patterns involving the target table (including via passthrough CTEs)
             for join in stmt.find_all(exp.Join):
                 join_tbl = join.this
                 if not isinstance(join_tbl, exp.Table):
                     continue
                 join_fqn = _full_table_ident(join_tbl)
-                if table_basename(join_fqn) in cte_names:
-                    continue
+                join_base = table_basename(join_fqn)
+                if join_base in cte_names:
+                    if join_base in cte_to_fqn:
+                        join_fqn = cte_to_fqn[join_base]
+                    else:
+                        continue
 
                 on_expr = join.args.get("on")
                 using_exprs = join.args.get("using")
@@ -384,14 +435,31 @@ def analyze_sql_corpus(
 
             # 2. Extract recurring WHERE filters
             for where in stmt.find_all(exp.Where):
+                scope_sel = where.find_ancestor(exp.Select)
+                where_single_target = single_table_query
+                if not where_single_target and scope_sel is not None:
+                    scope_tables = [
+                        t
+                        for t in scope_sel.find_all(exp.Table)
+                        if t.find_ancestor(exp.Select) is scope_sel and t.name
+                    ]
+                    if len(scope_tables) == 1:
+                        st0 = scope_tables[0]
+                        st0_name = st0.name.lower()
+                        st0_fqn = cte_to_fqn.get(st0_name, _full_table_ident(st0))
+                        where_single_target = tables_match(st0_fqn, target_table)
+
                 for pred in _split_and_predicates(where.this):
                     pred_cols = list(pred.find_all(exp.Column))
                     if not pred_cols:
                         continue
                     pred_tables = {c.table.lower() for c in pred_cols if c.table}
-                    if single_table_query or not pred_tables or (pred_tables & target_aliases):
+                    if where_single_target or not pred_tables or (pred_tables & target_aliases):
                         pred_sql = _canonicalize_expression(
-                            pred, alias_map, redact_sensitive=redact_sensitive
+                            pred,
+                            alias_map,
+                            redact_sensitive=redact_sensitive,
+                            default_table=target_base if where_single_target else None,
                         )
                         filter_counts[pred_sql] += 1
                         if snippet.source not in filter_sources[pred_sql] and len(filter_sources[pred_sql]) < 5:
