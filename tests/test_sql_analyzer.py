@@ -80,3 +80,62 @@ def test_sensitive_literal_redaction_in_history_mode() -> None:
     assert any("<REDACTED>" in p for p in preds)
     assert not any("alice.smith@example.com" in p for p in preds)
     assert any("'active'" in p for p in preds)
+
+
+def test_passthrough_cte_propagates_downstream_joins_and_filters() -> None:
+    snippets = [
+        SqlSnippet(
+            sql="""
+            WITH latest_subs AS (
+                SELECT s.subscription_id, s.customer_id, s.status, s.mrr_usd
+                FROM fct_subscription_snapshots AS s
+                WHERE s.is_sandbox = FALSE
+                QUALIFY ROW_NUMBER() OVER (PARTITION BY s.subscription_id ORDER BY s.snapshot_date DESC) = 1
+            )
+            SELECT SUM(mrr_usd)
+            FROM latest_subs
+            WHERE status = 'active'
+            """,
+            source="mart_active_mrr.sql",
+        ),
+        SqlSnippet(
+            sql="""
+            WITH latest_sub AS (
+                SELECT s.subscription_id, s.customer_id, s.status, s.mrr_usd
+                FROM fct_subscription_snapshots AS s
+                WHERE s.is_sandbox = FALSE
+                QUALIFY ROW_NUMBER() OVER (PARTITION BY s.subscription_id ORDER BY s.snapshot_date DESC) = 1
+            ),
+            active_customers AS (
+                SELECT c.customer_id, c.segment
+                FROM dim_customers AS c
+                WHERE c.is_employee = FALSE AND c.deleted_at IS NULL
+            )
+            SELECT ac.segment, SUM(ls.mrr_usd)
+            FROM latest_sub AS ls
+            JOIN active_customers AS ac
+              ON ls.customer_id = ac.customer_id
+            WHERE ls.status = 'active'
+            GROUP BY 1
+            """,
+            source="mrr_by_segment.sql",
+        ),
+    ]
+
+    result = analyze_sql_corpus(snippets, target_table="fct_subscription_snapshots")
+
+    assert result.matching_queries == 2
+    assert len(result.joins) == 1
+    assert result.joins[0].target_table == "dim_customers"
+    assert result.joins[0].count == 1
+    assert (
+        "fct_subscription_snapshots.customer_id = dim_customers.customer_id"
+        in result.joins[0].condition
+    )
+
+    predicates = {f.predicate: f.count for f in result.filters}
+    assert predicates.get("fct_subscription_snapshots.is_sandbox = FALSE") == 2
+    assert predicates.get("fct_subscription_snapshots.status = 'active'") == 2
+    # Must not leak peer-table filters from active_customers CTE
+    assert not any("is_employee" in p or "deleted_at" in p for p in predicates)
+
