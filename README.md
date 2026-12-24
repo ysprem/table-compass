@@ -105,6 +105,25 @@ TableCompass immediately surfaces:
 
 ---
 
+## Blind A/B First-Try SQL Accuracy Benchmark
+
+We evaluated two fresh same-model agents with zero prior context on **8 natural stakeholder questions** over a 6-table messy DuckDB analytics warehouse (~5,700 rows) + 10-file dbt/SQL/Python repo (`examples/benchmark/`), with no execution retries:
+
+| Arm | Exact First-Try Accuracy | SQL Syntax Errors | Strict `lint_sql` Pass |
+| :--- | :---: | :---: | :---: |
+| **Control (Schema-Only Baseline)** | **2 / 8 (25.0%)** | 0 | 2 / 8 |
+| **Treatment (TableCompass)** | **7 / 8 (87.5%)** | 0 | **8 / 8** |
+
+Every Control failure ran cleanly with **0 syntax errors**, silently returning wrong numbers (up to **+4.0%** off) by missing recurring tribal filters like `dim_customers.deleted_at IS NULL`. Reproduce locally with:
+
+```bash
+uv run python examples/benchmark/run_ab_benchmark.py
+```
+
+See [examples/benchmark/README.md](examples/benchmark/README.md) for the full methodology, verbatim SQL submissions, and instructions for benchmarking your own agent.
+
+---
+
 ## Development
 
 ```bash

@@ -224,3 +224,81 @@ def test_mcp_lint_sql_and_cli_lint_end_to_end(tmp_path: Path, capsys) -> None:
     assert rc_pass == 0
     out_pass = capsys.readouterr().out
     assert "TableCompass SQL Lint: PASS" in out_pass
+
+
+def test_soft_delete_is_null_filter_column_not_flagged_as_trap(tmp_path: Path) -> None:
+    """Columns like `deleted_at` are >90% NULL by design when used in active `IS NULL` filters."""
+    # Even a v0.1-formatted dossier that wrote 'High nulls (96%)' should not trigger a false trap
+    # when `deleted_at IS NULL` is a recurring Standard Filter.
+    legacy_dossier = """---
+table: dim_customers
+dialect: duckdb
+schema_hash: deadbeef12345678
+researched_at: 2026-12-23T00:00:00Z
+sources_used:
+  - repo_miner
+  - warehouse_metadata
+---
+
+# `dim_customers`
+
+## Standard Filters (Tribal Rules)
+- `dim_customers.is_employee = FALSE` _(seen in 7/7 queries)_
+- `dim_customers.deleted_at IS NULL` _(seen in 7/7 queries)_
+
+## Columns & Potential Traps
+| Column | Type | Null % | Unique | Query Refs | Notes |
+| :--- | :--- | :---: | :---: | :---: | :--- |
+| `customer_id` | `VARCHAR` | 0.0% | 200 | 7 | — |
+| `is_employee` | `BOOLEAN` | 0.0% | 2 | 7 | — |
+| `deleted_at` | `TIMESTAMP` | 96.0% | 1 | 7 | High nulls (96%) |
+| `legacy_crm_id` | `VARCHAR` | 94.0% | 3 | 0 | Unused in observed queries — verify before using; High nulls (94%) |
+"""
+    save_dossier(
+        table_fqn="dim_customers",
+        markdown_body=legacy_dossier,
+        repo_path=tmp_path,
+        dialect="duckdb",
+        schema_hash="deadbeef12345678",
+        sources_used=["repo_miner", "warehouse_metadata"],
+    )
+
+    guardrails = parse_dossier_guardrails(legacy_dossier, table_fqn="dim_customers")
+    assert "deleted_at" not in guardrails.trap_columns
+    assert "legacy_crm_id" in guardrails.trap_columns
+
+    good_sql = """
+    SELECT COUNT(*)
+    FROM dim_customers
+    WHERE is_employee = FALSE
+      AND deleted_at IS NULL
+    """
+    ok_report = lint_sql(good_sql, repo_path=tmp_path, strict=True, fallback_to_repo=False)
+    assert ok_report.passed is True
+    assert ok_report.findings == []
+
+    bad_sql = """
+    SELECT legacy_crm_id
+    FROM dim_customers
+    WHERE is_employee = FALSE
+      AND deleted_at IS NULL
+    """
+    bad_report = lint_sql(bad_sql, repo_path=tmp_path, strict=True, fallback_to_repo=False)
+    assert bad_report.passed is False
+    assert [f.code for f in bad_report.findings] == ["DEPRECATED_OR_TRAP_COLUMN"]
+
+
+def test_reproducible_ab_benchmark_and_strict_lint_precision(tmp_path: Path) -> None:
+    """Verify the 6-table A/B benchmark reproduces cleanly and lint_sql has 0 false positives."""
+    from examples.benchmark.run_ab_benchmark import run_benchmark
+
+    res = run_benchmark(work_dir=tmp_path)
+    assert res["control"]["correct"] == 2
+    assert res["control"]["total"] == 8
+    assert res["control"]["lint_strict_passed"] == 2
+
+    assert res["treatment"]["correct"] == 7
+    assert res["treatment"]["total"] == 8
+    assert res["treatment"]["lint_strict_passed"] == 8
+
+

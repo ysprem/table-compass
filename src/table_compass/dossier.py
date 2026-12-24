@@ -255,6 +255,7 @@ def render_dossier(
             col_usage[k.lower()] = col_usage.get(k.lower(), 0) + v
 
     dbt_col_docs = repo_digest.dbt_column_descriptions if repo_digest else {}
+    null_filter_cols = extract_null_filter_columns(filters)
 
     lines.append("## Columns & Potential Traps")
     if table_meta and table_meta.columns:
@@ -272,7 +273,10 @@ def render_dossier(
             if total_q >= 2 and refs == 0:
                 note_parts.append("Unused in observed queries — verify before using")
             if c.null_pct is not None and c.null_pct >= 50.0:
-                note_parts.append(f"High nulls ({c.null_pct:.0f}%)")
+                if cname in null_filter_cols:
+                    note_parts.append("Active IS NULL filter column (sparse by design)")
+                else:
+                    note_parts.append(f"High nulls ({c.null_pct:.0f}%)")
             notes = "; ".join(note_parts) if note_parts else "—"
             lines.append(f"| `{c.name}` | `{c.data_type}` | {null_s} | {uniq_s} | {refs} | {notes} |")
     elif col_usage:
@@ -368,6 +372,31 @@ _NON_ADDITIVE_NOTE_KEYWORDS = (
 )
 
 
+_IS_NULL_FILTER_RE = re.compile(
+    r"(?:^|[\s(])`?([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?)`?\s+IS\s+(?:NOT\s+)?NULL\b",
+    re.IGNORECASE,
+)
+_HARD_TRAP_KEYWORDS = (
+    "unused in observed",
+    "deprecated",
+    "do not use",
+    "don't use",
+    "legacy",
+    "obsolete",
+)
+
+
+def extract_null_filter_columns(filters: list[FilterPattern]) -> set[str]:
+    """Return normalized column names actively used in IS [NOT] NULL tribal filters (e.g. deleted_at)."""
+    cols: set[str] = set()
+    for fp in filters:
+        for match in _IS_NULL_FILTER_RE.finditer(fp.predicate):
+            col = table_basename(match.group(1))
+            if col:
+                cols.add(col)
+    return cols
+
+
 def extract_dedup_partition_keys(pattern: str) -> list[str]:
     """Extract normalized column names used in PARTITION BY or DISTINCT ON dedup idioms."""
     keys: list[str] = []
@@ -423,13 +452,18 @@ def parse_dossier_guardrails(
                 FilterPattern(predicate=raw_filter.strip(), count=999, sources=[source])
             )
 
+    pinned_traps: set[str] = set()
     fm_traps = fm.get("trap_columns")
     if isinstance(fm_traps, dict):
         for col, reason in fm_traps.items():
-            guardrails.trap_columns[table_basename(str(col))] = str(reason)
+            cname = table_basename(str(col))
+            guardrails.trap_columns[cname] = str(reason)
+            pinned_traps.add(cname)
     elif isinstance(fm_traps, list):
         for col in fm_traps:
-            guardrails.trap_columns[table_basename(str(col))] = "Flagged as trap column in dossier frontmatter"
+            cname = table_basename(str(col))
+            guardrails.trap_columns[cname] = "Flagged as trap column in dossier frontmatter"
+            pinned_traps.add(cname)
 
     fm_non_add = fm.get("non_additive_columns")
     if isinstance(fm_non_add, dict):
@@ -539,5 +573,14 @@ def parse_dossier_guardrails(
 
                     if any(kw in notes_lower for kw in _NON_ADDITIVE_NOTE_KEYWORDS):
                         guardrails.non_additive_columns[col_name] = notes
+
+    # Exempt columns actively used in IS [NOT] NULL tribal filters (e.g. deleted_at IS NULL)
+    # when their only warning is high null rate (sparse by design, not deprecated/unused).
+    null_filter_cols = extract_null_filter_columns(guardrails.required_filters)
+    for col_name in list(guardrails.trap_columns):
+        if col_name in null_filter_cols and col_name not in pinned_traps:
+            reason_lower = guardrails.trap_columns[col_name].lower()
+            if not any(kw in reason_lower for kw in _HARD_TRAP_KEYWORDS):
+                del guardrails.trap_columns[col_name]
 
     return guardrails

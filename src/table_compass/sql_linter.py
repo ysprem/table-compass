@@ -24,6 +24,7 @@ from table_compass.adapters.base import get_adapter
 from table_compass.dossier import (
     extract_dedup_partition_keys,
     extract_non_additive_hints,
+    extract_null_filter_columns,
     parse_dossier_guardrails,
     resolve_dossier_path,
 )
@@ -207,6 +208,8 @@ def _merge_warehouse_metadata(
         for col, reason in extract_non_additive_hints(table_meta.storage.description).items():
             guardrails.non_additive_columns.setdefault(col, reason)
 
+    null_filter_cols = extract_null_filter_columns(guardrails.required_filters)
+
     for col in table_meta.columns:
         cname = col.name.lower()
         guardrails.all_known_columns.add(cname)
@@ -217,7 +220,7 @@ def _merge_warehouse_metadata(
                 reasons.append(col.description)
             if any(kw in desc_lower for kw in _NON_ADDITIVE_DOC_KEYWORDS):
                 guardrails.non_additive_columns.setdefault(cname, col.description)
-        if col.null_pct is not None and col.null_pct >= 50.0:
+        if col.null_pct is not None and col.null_pct >= 50.0 and cname not in null_filter_cols:
             reasons.append(f"High nulls ({col.null_pct:.1f}%)")
         if (
             repo_col_usage is not None
