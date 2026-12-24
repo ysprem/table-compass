@@ -2,7 +2,12 @@
   "mcpServers": {
     "table-compass": {
       "command": "uvx",
-      "args": ["table-compass", "mcp"]
+      "args": [
+        "--from",
+        "git+https://github.com/ysprem/table-compass.git",
+        "table-compass",
+        "mcp"
+      ]
     }
   }
 }

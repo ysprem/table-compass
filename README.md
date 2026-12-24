@@ -43,7 +43,7 @@ agy plugin validate --strict ./table-compass
 ### Codex CLI / Open Agent Plugins Spec
 Point Codex at the repo (uses root `plugin.json`, `skills/table-compass/SKILL.md`, and `mcp.json`), or register the MCP server directly:
 ```bash
-uvx table-compass mcp
+uvx --from git+https://github.com/ysprem/table-compass.git table-compass mcp
 ```
 
 ### Optional Warehouse Extras
